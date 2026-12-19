@@ -5,57 +5,175 @@ const PORT = process.env.PORT || 3000;
 const TOKEN = process.env.APIFY_TOKEN;
 const ACTOR_ID = process.env.APIFY_ACTOR_ID || "v9gOrkuZaDDHlvY5v";
 
-const CHANNEL_NAME = "JHX MODS BR";
+const UPDATE_INTERVAL = 60 * 1000;
+
+const CHANNELS = [
+  "https://whatsapp.com/channel/0029Vb8TG8d6rsQ4XQia3N",
+  "https://whatsapp.com/channel/0029VbC7FWcJENxsIOsndS15"
+];
 
 let cache = null;
-let cacheTime = 0;
-let pending = null;
+let lastUpdate = null;
+let refreshPromise = null;
 
-async function getFollowers() {
+function findCount(obj) {
+  if (!obj || typeof obj !== "object") return null;
+
+  const keys = [
+    "followers",
+    "followerCount",
+    "followersCount",
+    "follower_count",
+    "subscriberCount"
+  ];
+
+  for (const key of keys) {
+    if (obj[key] !== undefined) {
+      const value = Number(obj[key]);
+
+      if (Number.isFinite(value)) return value;
+    }
+  }
+
+  for (const value of Object.values(obj)) {
+    if (value && typeof value === "object") {
+      const result = findCount(value);
+      if (result !== null) return result;
+    }
+  }
+
+  return null;
+}
+
+function findChannel(data) {
+  if (!data || typeof data !== "object") return null;
+
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      const result = findChannel(item);
+      if (result) return result;
+    }
+    return null;
+  }
+
+  const names = [
+    data.channelName,
+    data.channel_name,
+    data.name,
+    data.title
+  ];
+
+  const name = names.find(
+    value => typeof value === "string"
+  );
+
+  if (name && name.toLowerCase().includes("jhx mods br")) {
+    const followers = findCount(data);
+
+    if (followers !== null) {
+      return {
+        channel: "JHX MODS BR",
+        followers
+      };
+    }
+  }
+
+  for (const value of Object.values(data)) {
+    if (value && typeof value === "object") {
+      const result = findChannel(value);
+      if (result) return result;
+    }
+  }
+
+  return null;
+}
+
+async function collectFollowers() {
   if (!TOKEN) {
-    throw new Error("APIFY_TOKEN não configurado.");
+    throw new Error("Configure APIFY_TOKEN no Render.");
   }
 
   const url =
-    `https://api.apify.com/v2/actors/${encodeURIComponent(ACTOR_ID)}/runs/last/log`;
+    `https://api.apify.com/v2/acts/${ACTOR_ID}/run-sync-get-dataset-items?clean=true&format=json&timeout=120`;
+
+  const input = {
+    channels: CHANNELS,
+    monitorMode: "followers-change",
+    monitoringMode: false,
+    resetMonitoringState: false,
+    useProxy: true,
+    maxChannels: 100
+  };
 
   const response = await fetch(url, {
+    method: "POST",
     headers: {
-      Authorization: `Bearer ${TOKEN}`,
-      Accept: "text/plain"
-    }
+      "Authorization": `Bearer ${TOKEN}`,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(130000)
   });
 
   if (!response.ok) {
-    throw new Error("Apify HTTP " + response.status);
+    const errorText = await response.text();
+    throw new Error(
+      `Apify HTTP ${response.status}: ${errorText.slice(0, 300)}`
+    );
   }
 
-  const log = await response.text();
+  const data = await response.json();
 
-  const escaped = CHANNEL_NAME.replace(
-    /[.*+?^${}()|[\]\\]/g,
-    "\\$&"
-  );
+  const channel = findChannel(data);
 
-  const regex = new RegExp(
-    `"${escaped}"\\s*\\([^)]*\\)\\s*-\\s*([\\d,]+)\\s+followers`,
-    "i"
-  );
-
-  const match = log.match(regex);
-
-  if (!match) {
+  if (!channel) {
     throw new Error(
-      "Canal não encontrado no Log da última execução. Execute o Actor novamente."
+      "JHX MODS BR não encontrado no Dataset retornado pela Apify."
     );
   }
 
   return {
-    channel: CHANNEL_NAME,
-    followers: Number(match[1].replace(/,/g, "")),
+    channel: channel.channel,
+    followers: channel.followers,
     updatedAt: new Date().toISOString()
   };
 }
+
+async function refreshFollowers() {
+  if (refreshPromise) return refreshPromise;
+
+  refreshPromise = (async () => {
+    try {
+      const result = await collectFollowers();
+
+      cache = result;
+      lastUpdate = new Date();
+
+      console.log(
+        `[JHX] Atualizado: ${result.followers} seguidores`
+      );
+
+      return result;
+    } catch (error) {
+      console.error("[JHX] Erro:", error.message);
+
+      if (cache) return cache;
+
+      throw error;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+// Primeira coleta e atualizações automáticas a cada minuto.
+refreshFollowers().catch(() => {});
+
+setInterval(() => {
+  refreshFollowers().catch(() => {});
+}, UPDATE_INTERVAL);
 
 const server = http.createServer(async (req, res) => {
   const pathname = new URL(
@@ -63,7 +181,11 @@ const server = http.createServer(async (req, res) => {
     "http://localhost"
   ).pathname;
 
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader(
+    "Content-Type",
+    "application/json; charset=utf-8"
+  );
+
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Cache-Control", "no-store");
 
@@ -75,32 +197,24 @@ const server = http.createServer(async (req, res) => {
   if (pathname === "/") {
     return res.end(JSON.stringify({
       status: "online",
-      service: "JHX WhatsApp Monitor"
+      service: "JHX WhatsApp Monitor",
+      automaticUpdate: "60 seconds",
+      lastUpdate
     }));
   }
 
   if (pathname === "/api/followers") {
     try {
-      if (!cache || Date.now() - cacheTime >= 1000) {
-        if (!pending) {
-          pending = getFollowers();
-        }
-
-        try {
-          cache = await pending;
-          cacheTime = Date.now();
-        } finally {
-          pending = null;
-        }
-      }
+      const result = cache || await refreshFollowers();
 
       return res.end(JSON.stringify({
         success: true,
-        ...cache
+        ...result,
+        lastUpdate
       }));
-
     } catch (error) {
-      res.writeHead(502);
+      res.writeHead(500);
+
       return res.end(JSON.stringify({
         success: false,
         error: error.message
@@ -109,11 +223,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   res.writeHead(404);
+
   res.end(JSON.stringify({
     error: "Rota não encontrada"
   }));
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("JHX WhatsApp Monitor iniciado na porta " + PORT);
+  console.log(`JHX Monitor online na porta ${PORT}`);
 });

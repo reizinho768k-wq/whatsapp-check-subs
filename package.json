@@ -1,16 +1,12 @@
+
 {
   "name": "jhx-whatsapp-monitor",
   "version": "1.0.0",
   "private": true,
-  "description": "Backend proxy for Apify WhatsApp channel follower dataset",
-  "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "engines": {
     "node": ">=18"
-  },
-  "dependencies": {
-    "express": "^4.21.2"
   }
 }

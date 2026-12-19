@@ -6,18 +6,10 @@ const TOKEN = process.env.APIFY_TOKEN;
 const ACTOR_ID = process.env.APIFY_ACTOR_ID || "v9gOrkuZaDDHlvY5v";
 
 const CHANNEL_NAME = "JHX MODS BR";
-const CHANNEL_URL = process.env.WHATSAPP_CHANNEL_URL || "";
 
 let cache = null;
 let cacheTime = 0;
-let pendingRequest = null;
-
-function normalize(value) {
-  return String(value || "")
-    .trim()
-    .toLowerCase()
-    .replace(/\/+$/, "");
-}
+let pending = null;
 
 async function getFollowers() {
   if (!TOKEN) {
@@ -25,12 +17,12 @@ async function getFollowers() {
   }
 
   const url =
-    `https://api.apify.com/v2/actors/${encodeURIComponent(ACTOR_ID)}/runs/last/dataset/items?format=json&clean=true`;
+    `https://api.apify.com/v2/actors/${encodeURIComponent(ACTOR_ID)}/runs/last/log`;
 
   const response = await fetch(url, {
     headers: {
       Authorization: `Bearer ${TOKEN}`,
-      Accept: "application/json"
+      Accept: "text/plain"
     }
   });
 
@@ -38,52 +30,30 @@ async function getFollowers() {
     throw new Error("Apify HTTP " + response.status);
   }
 
-  const items = await response.json();
+  const log = await response.text();
 
-  if (!Array.isArray(items) || items.length === 0) {
-    throw new Error(
-      "Dataset vazio. Execute novamente o Actor com monitoringMode false."
-    );
-  }
-
-  const validItems = items.filter(item =>
-    item &&
-    Number.isFinite(Number(item.followers)) &&
-    item.status !== "no-change" &&
-    item.status !== "first-check"
+  const escaped = CHANNEL_NAME.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&"
   );
 
-  const targetUrl = normalize(CHANNEL_URL);
-  const targetName = normalize(CHANNEL_NAME);
+  const regex = new RegExp(
+    `"${escaped}"\\s*\\([^)]*\\)\\s*-\\s*([\\d,]+)\\s+followers`,
+    "i"
+  );
 
-  let channel = validItems.find(item => {
-    const name = normalize(item.channelName);
-    const link = normalize(item.channelUrl);
+  const match = log.match(regex);
 
-    if (targetUrl && link === targetUrl) {
-      return true;
-    }
-
-    return name === targetName;
-  });
-
-  if (!channel) {
-    const statuses = items.map(item =>
-      item.status || "sem status"
-    );
-
+  if (!match) {
     throw new Error(
-      "Canal não encontrado nos dados desta execução. " +
-      "Status encontrados: " + statuses.join(", ") +
-      ". Verifique monitoringMode e execute novamente."
+      "Canal não encontrado no Log da última execução. Execute o Actor novamente."
     );
   }
 
   return {
-    channel: channel.channelName || CHANNEL_NAME,
-    followers: Number(channel.followers),
-    channelUrl: channel.channelUrl || "",
-    updatedAt: channel.scrapedAt || new Date().toISOString()
+    channel: CHANNEL_NAME,
+    followers: Number(match[1].replace(/,/g, "")),
+    updatedAt: new Date().toISOString()
   };
 }
 
@@ -95,58 +65,47 @@ const server = http.createServer(async (req, res) => {
 
   res.setHeader("Content-Type", "application/json; charset=utf-8");
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
   res.setHeader("Cache-Control", "no-store");
 
   if (req.method === "OPTIONS") {
     res.writeHead(204);
-    res.end();
-    return;
-  }
-
-  if (req.method !== "GET") {
-    res.writeHead(405);
-    res.end(JSON.stringify({ error: "Método não permitido" }));
-    return;
+    return res.end();
   }
 
   if (pathname === "/") {
-    res.end(JSON.stringify({
+    return res.end(JSON.stringify({
       status: "online",
       service: "JHX WhatsApp Monitor"
     }));
-    return;
   }
 
   if (pathname === "/api/followers") {
     try {
       if (!cache || Date.now() - cacheTime >= 1000) {
-        if (!pendingRequest) {
-          pendingRequest = getFollowers();
+        if (!pending) {
+          pending = getFollowers();
         }
 
         try {
-          cache = await pendingRequest;
+          cache = await pending;
           cacheTime = Date.now();
         } finally {
-          pendingRequest = null;
+          pending = null;
         }
       }
 
-      res.end(JSON.stringify({
+      return res.end(JSON.stringify({
         success: true,
         ...cache
       }));
 
     } catch (error) {
       res.writeHead(502);
-      res.end(JSON.stringify({
+      return res.end(JSON.stringify({
         success: false,
         error: error.message
       }));
     }
-
-    return;
   }
 
   res.writeHead(404);
